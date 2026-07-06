@@ -33,6 +33,7 @@ struct PinState(AtomicBool);
 struct DataSourceState(Mutex<DataSource>);
 struct EdgeRuntimeState(Mutex<EdgeRuntime>);
 struct LocalUsageCacheState(Mutex<LocalUsageCache>);
+struct WindowStateSaveState(Mutex<WindowStateSaveRuntime>);
 
 const EXPANDED_SIZE: (f64, f64) = (192.0, 284.0);
 const COMPACT_SIZE: (f64, f64) = (192.0, 78.0);
@@ -42,6 +43,7 @@ const EDGE_CURSOR_SNAP_DISTANCE: i32 = 8;
 const SCREEN_PADDING: i32 = 8;
 const EDGE_MOVE_SUPPRESS_MS: u64 = 900;
 const EDGE_MOVE_SETTLE_MS: u64 = 180;
+const WINDOW_STATE_SAVE_DEBOUNCE_MS: u64 = 300;
 const LOCAL_USAGE_CACHE_TTL: Duration = Duration::from_secs(30);
 #[cfg(windows)]
 const MENU_SHOW_HIDE: u32 = 1;
@@ -137,6 +139,14 @@ struct EdgeRuntime {
     drag_compact: bool,
     current_edge: Option<String>,
     drag_active: bool,
+    settle_worker_active: bool,
+}
+
+#[derive(Default)]
+struct WindowStateSaveRuntime {
+    generation: u64,
+    pending_position: Option<PhysicalPosition<i32>>,
+    worker_active: bool,
 }
 
 fn state_path(app: &AppHandle) -> Option<PathBuf> {
@@ -162,6 +172,62 @@ fn save_window_state(app: &AppHandle, position: PhysicalPosition<i32>) {
     if let Ok(content) = serde_json::to_string_pretty(&state) {
         let _ = fs::write(path, content);
     }
+}
+
+fn queue_window_state_save(
+    runtime: &WindowStateSaveState,
+    position: PhysicalPosition<i32>,
+) -> bool {
+    if let Ok(mut state) = runtime.0.lock() {
+        state.generation += 1;
+        state.pending_position = Some(position);
+        if state.worker_active {
+            return false;
+        }
+        state.worker_active = true;
+        return true;
+    }
+    false
+}
+
+fn current_window_state_save_generation(runtime: &WindowStateSaveState) -> u64 {
+    runtime.0.lock().map(|state| state.generation).unwrap_or(0)
+}
+
+fn finish_window_state_save_worker(
+    runtime: &WindowStateSaveState,
+) -> Option<PhysicalPosition<i32>> {
+    runtime.0.lock().ok().and_then(|mut state| {
+        state.worker_active = false;
+        state.pending_position.take()
+    })
+}
+
+fn schedule_window_state_save(app: AppHandle, position: PhysicalPosition<i32>) {
+    let runtime = app.state::<WindowStateSaveState>();
+    if !queue_window_state_save(&runtime, position) {
+        return;
+    }
+
+    thread::spawn(move || {
+        let mut observed_generation =
+            current_window_state_save_generation(&app.state::<WindowStateSaveState>());
+        loop {
+            thread::sleep(Duration::from_millis(WINDOW_STATE_SAVE_DEBOUNCE_MS));
+
+            let runtime = app.state::<WindowStateSaveState>();
+            let latest_generation = current_window_state_save_generation(&runtime);
+            if latest_generation != observed_generation {
+                observed_generation = latest_generation;
+                continue;
+            }
+
+            if let Some(position) = finish_window_state_save_worker(&runtime) {
+                save_window_state(&app, position);
+            }
+            return;
+        }
+    });
 }
 
 fn refresh_window(app: &AppHandle) {
@@ -689,21 +755,33 @@ fn collect_local_usage_snapshot() -> Result<LocalUsageSnapshot, String> {
 }
 
 fn cached_local_usage(cache: &LocalUsageCacheState) -> Result<LocalUsageSnapshot, String> {
-    let mut cache = cache
-        .0
-        .lock()
-        .map_err(|_| "failed to lock local usage cache".to_string())?;
-
-    if let (Some(loaded_at), Some(snapshot)) = (cache.loaded_at, cache.snapshot.as_ref()) {
-        if loaded_at.elapsed() < LOCAL_USAGE_CACHE_TTL {
-            return Ok(snapshot.clone());
+    {
+        let cache = cache
+            .0
+            .lock()
+            .map_err(|_| "failed to lock local usage cache".to_string())?;
+        if let Some(snapshot) = fresh_local_usage_snapshot(&cache, LOCAL_USAGE_CACHE_TTL) {
+            return Ok(snapshot);
         }
     }
 
     let snapshot = collect_local_usage_snapshot()?;
+    let mut cache = cache
+        .0
+        .lock()
+        .map_err(|_| "failed to lock local usage cache".to_string())?;
     cache.loaded_at = Some(Instant::now());
     cache.snapshot = Some(snapshot.clone());
     Ok(snapshot)
+}
+
+fn fresh_local_usage_snapshot(
+    cache: &LocalUsageCache,
+    ttl: Duration,
+) -> Option<LocalUsageSnapshot> {
+    let loaded_at = cache.loaded_at?;
+    let snapshot = cache.snapshot.as_ref()?;
+    (loaded_at.elapsed() < ttl).then(|| snapshot.clone())
 }
 
 fn totals_from_records(
@@ -847,7 +925,26 @@ fn set_current_edge(runtime: &EdgeRuntimeState, edge: Option<String>) {
     }
 }
 
-fn current_monitor_bounds(window: &Window) -> Result<(PhysicalPosition<i32>, PhysicalSize<u32>), String> {
+fn try_start_edge_settle_worker(runtime: &EdgeRuntimeState) -> bool {
+    if let Ok(mut state) = runtime.0.lock() {
+        if state.settle_worker_active {
+            return false;
+        }
+        state.settle_worker_active = true;
+        return true;
+    }
+    false
+}
+
+fn finish_edge_settle_worker(runtime: &EdgeRuntimeState) {
+    if let Ok(mut state) = runtime.0.lock() {
+        state.settle_worker_active = false;
+    }
+}
+
+fn current_monitor_bounds(
+    window: &Window,
+) -> Result<(PhysicalPosition<i32>, PhysicalSize<u32>), String> {
     let monitor = window
         .current_monitor()
         .map_err(|error| error.to_string())?
@@ -911,7 +1008,9 @@ fn set_edge_dock(window: &Window, edge: &str) -> Result<EdgeDockState, String> {
         monitor_right - dock_physical_size.width as i32
     };
 
-    window.set_size(dock_size).map_err(|error| error.to_string())?;
+    window
+        .set_size(dock_size)
+        .map_err(|error| error.to_string())?;
     window
         .set_position(PhysicalPosition::new(target_x, target_y))
         .map_err(|error| error.to_string())?;
@@ -945,7 +1044,9 @@ fn expand_from_edge(window: &Window, edge: &str, compact: bool) -> Result<(), St
         monitor_right - target_physical_size.width as i32
     };
 
-    window.set_size(target_size).map_err(|error| error.to_string())?;
+    window
+        .set_size(target_size)
+        .map_err(|error| error.to_string())?;
     window
         .set_position(PhysicalPosition::new(target_x, target_y))
         .map_err(|error| error.to_string())
@@ -994,7 +1095,9 @@ fn expand_from_drag_position(
         monitor_bottom - target_height - SCREEN_PADDING,
     );
 
-    window.set_size(target_size).map_err(|error| error.to_string())?;
+    window
+        .set_size(target_size)
+        .map_err(|error| error.to_string())?;
     window
         .set_position(PhysicalPosition::new(target_x, target_y))
         .map_err(|error| error.to_string())
@@ -1390,33 +1493,47 @@ fn auto_settle_edge_dock(window: &Window, runtime: &EdgeRuntimeState) {
 
 fn schedule_edge_settle(app: AppHandle, label: String) {
     let runtime = app.state::<EdgeRuntimeState>();
-    let generation = next_move_generation(&runtime);
+    next_move_generation(&runtime);
+    if !try_start_edge_settle_worker(&runtime) {
+        return;
+    }
 
     thread::spawn(move || {
-        thread::sleep(Duration::from_millis(EDGE_MOVE_SETTLE_MS));
+        let mut observed_generation = current_move_generation(&app.state::<EdgeRuntimeState>());
+        loop {
+            thread::sleep(Duration::from_millis(EDGE_MOVE_SETTLE_MS));
 
-        let runtime = app.state::<EdgeRuntimeState>();
-        let drag_active = is_drag_active(&runtime);
-        if generation != current_move_generation(&runtime)
-            || (!drag_active && is_edge_settle_suppressed(&runtime))
-        {
-            return;
-        }
-
-        if let Some(window) = app.get_window(&label) {
-            if drag_active {
-                if let Ok(state) = finish_edge_drag_state(&window, &runtime) {
-                    if state.docked {
-                        if let Some(edge) = state.edge {
-                            let _ = window.eval(&format!("window.applyEdgeDockFromHost?.({edge:?})"));
-                        }
-                    } else {
-                        let _ = window.eval("window.applyEdgeUndockFromHost?.()");
-                    }
-                }
-            } else {
-                auto_settle_edge_dock(&window, &runtime);
+            let runtime = app.state::<EdgeRuntimeState>();
+            let latest_generation = current_move_generation(&runtime);
+            if latest_generation != observed_generation {
+                observed_generation = latest_generation;
+                continue;
             }
+
+            finish_edge_settle_worker(&runtime);
+
+            let drag_active = is_drag_active(&runtime);
+            if !drag_active && is_edge_settle_suppressed(&runtime) {
+                return;
+            }
+
+            if let Some(window) = app.get_window(&label) {
+                if drag_active {
+                    if let Ok(state) = finish_edge_drag_state(&window, &runtime) {
+                        if state.docked {
+                            if let Some(edge) = state.edge {
+                                let _ = window
+                                    .eval(&format!("window.applyEdgeDockFromHost?.({edge:?})"));
+                            }
+                        } else {
+                            let _ = window.eval("window.applyEdgeUndockFromHost?.()");
+                        }
+                    }
+                } else {
+                    auto_settle_edge_dock(&window, &runtime);
+                }
+            }
+            return;
         }
     });
 }
@@ -1544,6 +1661,9 @@ fn main() {
         .manage(PinState(AtomicBool::new(true)))
         .manage(DataSourceState(Mutex::new(DataSource::LocalLogs)))
         .manage(LocalUsageCacheState(Mutex::new(LocalUsageCache::default())))
+        .manage(WindowStateSaveState(Mutex::new(
+            WindowStateSaveRuntime::default(),
+        )))
         .manage(EdgeRuntimeState(Mutex::new(EdgeRuntime {
             suppress_until: None,
             move_generation: 0,
@@ -1553,6 +1673,7 @@ fn main() {
             drag_compact: false,
             current_edge: None,
             drag_active: false,
+            settle_worker_active: false,
         })))
         .system_tray(tray)
         .invoke_handler(tauri::generate_handler![
@@ -1594,7 +1715,7 @@ fn main() {
         .on_window_event(|event| {
             if let WindowEvent::Moved(position) = event.event() {
                 let app_handle = event.window().app_handle();
-                save_window_state(&app_handle, *position);
+                schedule_window_state_save(app_handle.clone(), *position);
                 let runtime = app_handle.state::<EdgeRuntimeState>();
                 keep_window_in_monitor(event.window(), &runtime);
                 if is_drag_active(&runtime) || !is_edge_settle_suppressed(&runtime) {
@@ -1636,4 +1757,81 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Token Pet");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot_with_records(records: Vec<UsageRecord>) -> LocalUsageSnapshot {
+        LocalUsageSnapshot {
+            source_path: "test".to_string(),
+            records,
+            models: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fresh_cache_snapshot_returns_clone() {
+        let snapshot = snapshot_with_records(vec![UsageRecord {
+            ts: 123,
+            model: Some("codex-test".to_string()),
+            input_tokens: 10,
+            output_tokens: 20,
+            cache_tokens: 5,
+        }]);
+        let cache = LocalUsageCache {
+            loaded_at: Some(Instant::now()),
+            snapshot: Some(snapshot),
+        };
+
+        let fresh = fresh_local_usage_snapshot(&cache, Duration::from_secs(30));
+
+        assert_eq!(fresh.unwrap().records.len(), 1);
+    }
+
+    #[test]
+    fn expired_cache_snapshot_is_not_reused() {
+        let cache = LocalUsageCache {
+            loaded_at: Some(Instant::now() - Duration::from_secs(31)),
+            snapshot: Some(snapshot_with_records(Vec::new())),
+        };
+
+        assert!(fresh_local_usage_snapshot(&cache, Duration::from_secs(30)).is_none());
+    }
+
+    #[test]
+    fn edge_settle_scheduler_allows_only_one_worker_until_finished() {
+        let runtime = EdgeRuntimeState(Mutex::new(EdgeRuntime {
+            suppress_until: None,
+            move_generation: 0,
+            drag_cursor_offset_x: None,
+            drag_cursor_offset_y: None,
+            last_cursor_x: None,
+            drag_compact: false,
+            current_edge: None,
+            drag_active: false,
+            settle_worker_active: false,
+        }));
+
+        assert!(try_start_edge_settle_worker(&runtime));
+        assert!(!try_start_edge_settle_worker(&runtime));
+        finish_edge_settle_worker(&runtime);
+        assert!(try_start_edge_settle_worker(&runtime));
+    }
+
+    #[test]
+    fn window_state_save_scheduler_keeps_latest_position_in_one_worker() {
+        let runtime = WindowStateSaveState(Mutex::new(WindowStateSaveRuntime::default()));
+        let first = PhysicalPosition::new(10, 20);
+        let latest = PhysicalPosition::new(30, 40);
+
+        assert!(queue_window_state_save(&runtime, first));
+        assert!(!queue_window_state_save(&runtime, latest));
+        assert_eq!(current_window_state_save_generation(&runtime), 2);
+
+        let pending = finish_window_state_save_worker(&runtime).unwrap();
+        assert_eq!(pending, latest);
+        assert!(queue_window_state_save(&runtime, first));
+    }
 }

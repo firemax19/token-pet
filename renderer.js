@@ -10,15 +10,12 @@ const tabButtons = document.querySelectorAll(".tab-btn");
 const modelSelect = document.getElementById("modelSelect");
 
 const invoke = window.__TAURI__.tauri.invoke;
-const appWindow = window.__TAURI__.window?.appWindow;
 const REFRESH_INTERVAL_MS = 30000;
 
 let isPinned = true;
 let isCompact = localStorage.getItem("tokenPetLayout") === "compact";
 let isEdgeDocked = false;
 let edgeDockSide = null;
-let collapseTimer = 0;
-let moveSettleTimer = 0;
 let suppressMoveSettleUntil = 0;
 let dragFinalizeTimer = 0;
 let manualDrag = null;
@@ -86,49 +83,25 @@ function loadMascot() {
 }
 
 async function refreshStats() {
+  const generation = refreshGeneration;
+  const period = currentPeriod;
+  const model = currentModel;
+
   try {
     const stats = await invoke("get_stats", {
-      period: currentPeriod,
-      model: currentModel === "all" ? null : currentModel,
+      period,
+      model: model === "all" ? null : model,
     });
+    if (generation !== refreshGeneration || period !== currentPeriod || model !== currentModel) return;
     applyStats(stats);
   } catch (error) {
+    if (generation !== refreshGeneration || period !== currentPeriod || model !== currentModel) return;
     tokenValue.textContent = "0";
     smallStat.textContent = "\u8bfb\u53d6\u5931\u8d25";
   }
 }
 
 window.refreshStats = refreshStats;
-
-async function refreshModels() {
-  if (!modelSelect) return;
-
-  try {
-    const models = await invoke("get_models", { period: currentPeriod });
-    const previousModel = currentModel;
-
-    modelSelect.innerHTML = "";
-    const allOption = document.createElement("option");
-    allOption.value = "all";
-    allOption.textContent = "\u5168\u90e8\u6a21\u578b";
-    modelSelect.appendChild(allOption);
-
-    models.forEach(model => {
-      const option = document.createElement("option");
-      option.value = model;
-      option.textContent = model;
-      modelSelect.appendChild(option);
-    });
-
-    currentModel = models.includes(previousModel) ? previousModel : "all";
-    modelSelect.value = currentModel;
-  } catch (error) {
-    modelSelect.innerHTML = '<option value="all">\u5168\u90e8\u6a21\u578b</option>';
-    currentModel = "all";
-  }
-}
-
-window.refreshModels = refreshModels;
 
 async function refreshDashboard() {
   const generation = ++refreshGeneration;
@@ -201,7 +174,6 @@ async function startWindowDrag(event) {
   if (event.target.closest(".tools, button, .tab-btn, .model-select")) return;
 
   event.preventDefault();
-  window.clearTimeout(collapseTimer);
   event.target.setPointerCapture?.(event.pointerId);
 
   manualDrag = {
@@ -261,19 +233,6 @@ function suppressMoveSettle(duration = 260) {
   suppressMoveSettleUntil = Date.now() + duration;
 }
 
-function scheduleEdgeDockSettle(delay = 180) {
-  window.clearTimeout(moveSettleTimer);
-  moveSettleTimer = window.setTimeout(() => {
-    if (Date.now() < suppressMoveSettleUntil) return;
-    settleEdgeDock();
-  }, delay);
-}
-
-async function settleEdgeDock() {
-  const state = await invoke("settle_edge_dock").catch(() => ({ docked: false, edge: null }));
-  setEdgeDockState(Boolean(state.docked), state.edge || null);
-}
-
 function showContextMenu(event) {
   event.preventDefault();
   event.stopPropagation();
@@ -283,7 +242,7 @@ function showContextMenu(event) {
   }).catch(() => {});
 }
 
-refreshButton.addEventListener("click", refreshStats);
+refreshButton.addEventListener("click", refreshDashboard);
 tabButtons.forEach(btn => {
   btn.addEventListener("click", () => {
     tabButtons.forEach(b => b.classList.remove("active"));

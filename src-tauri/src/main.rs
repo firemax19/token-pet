@@ -5,10 +5,10 @@ use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     env, fs,
     io::{BufRead, BufReader},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
@@ -33,6 +33,7 @@ struct PinState(AtomicBool);
 struct DataSourceState(Mutex<DataSource>);
 struct EdgeRuntimeState(Mutex<EdgeRuntime>);
 struct LocalUsageCacheState(Mutex<LocalUsageCache>);
+struct GrokUsageCacheState(Mutex<LocalUsageCache>);
 struct WindowStateSaveState(Mutex<WindowStateSaveRuntime>);
 
 const EXPANDED_SIZE: (f64, f64) = (192.0, 284.0);
@@ -54,12 +55,15 @@ const MENU_SOURCE_LOCAL: u32 = 3;
 #[cfg(windows)]
 const MENU_SOURCE_CCSWITCH: u32 = 4;
 #[cfg(windows)]
-const MENU_QUIT: u32 = 5;
+const MENU_SOURCE_GROK: u32 = 5;
+#[cfg(windows)]
+const MENU_QUIT: u32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DataSource {
     LocalLogs,
     CcSwitch,
+    GrokBuild,
 }
 
 impl DataSource {
@@ -67,6 +71,7 @@ impl DataSource {
         match self {
             DataSource::LocalLogs => "local",
             DataSource::CcSwitch => "ccswitch",
+            DataSource::GrokBuild => "grok",
         }
     }
 }
@@ -252,6 +257,13 @@ fn update_source_menu(app: &AppHandle, source: DataSource) {
         } else {
             "[ ] cc-switch"
         });
+    let _ = tray
+        .get_item("source_grok")
+        .set_title(if source == DataSource::GrokBuild {
+            "[x] Grok Build"
+        } else {
+            "[ ] Grok Build"
+        });
 }
 
 fn set_data_source(app: &AppHandle, next: DataSource) {
@@ -262,10 +274,7 @@ fn set_data_source(app: &AppHandle, next: DataSource) {
     update_source_menu(app, next);
     refresh_window(app);
     if let Some(menu_win) = app.get_window("context_menu") {
-        let src_str = match next {
-            DataSource::LocalLogs => "local",
-            DataSource::CcSwitch => "ccswitch",
-        };
+        let src_str = next.as_str();
         let _ = menu_win.eval(&format!("window.updateMarkers(\"{src_str}\")"));
     }
 }
@@ -843,6 +852,262 @@ fn get_local_log_models(period: &str, cache: &LocalUsageCacheState) -> Result<Ve
     }
 }
 
+fn grok_home_dir() -> PathBuf {
+    if let Ok(explicit) = env::var("GROK_HOME") {
+        return PathBuf::from(explicit);
+    }
+    if let Ok(user_profile) = env::var("USERPROFILE") {
+        return PathBuf::from(user_profile).join(".grok");
+    }
+    if let Ok(home) = env::var("HOME") {
+        return PathBuf::from(home).join(".grok");
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".grok")
+}
+
+fn collect_updates_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_updates_jsonl_files(&path, out);
+        } else if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == "updates.jsonl")
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn read_grok_summary_model(session_dir: &Path) -> Option<String> {
+    let content = fs::read_to_string(session_dir.join("summary.json")).ok()?;
+    let value: Value = serde_json::from_str(&content).ok()?;
+    value
+        .get("current_model_id")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
+fn json_meta_id(value: &Value) -> Option<String> {
+    match value {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Extract (ts, stream_group_key, total_tokens, model) from a Grok session update line.
+/// stream_group_key prefers streamStartMs (one inference call); falls back to promptId.
+fn extract_grok_update_meta(value: &Value) -> Option<(i64, String, i64, Option<String>)> {
+    let params = value.get("params")?;
+    let meta = params.get("_meta")?;
+    let total_tokens = meta.get("totalTokens").and_then(Value::as_i64)?;
+    if total_tokens <= 0 {
+        return None;
+    }
+
+    let prompt_id = meta.get("promptId").and_then(Value::as_str).unwrap_or("");
+    let stream_key = meta
+        .get("streamStartMs")
+        .and_then(json_meta_id)
+        .or_else(|| meta.get("turnStartMs").and_then(json_meta_id))
+        .or_else(|| {
+            if prompt_id.is_empty() {
+                None
+            } else {
+                Some(format!("prompt:{prompt_id}"))
+            }
+        })?;
+
+    // Keep prompt in the key so two prompts with missing stream ids never merge.
+    let group_key = if stream_key.starts_with("prompt:") {
+        stream_key
+    } else {
+        format!("{prompt_id}|{stream_key}")
+    };
+
+    let ts = value
+        .get("timestamp")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            meta.get("agentTimestampMs")
+                .and_then(Value::as_i64)
+                .map(|ms| ms / 1000)
+        })?;
+
+    let model = params
+        .get("update")
+        .and_then(|update| update.get("content"))
+        .and_then(|content| content.get("_meta"))
+        .and_then(|content_meta| content_meta.get("modelId"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
+    Some((ts, group_key, total_tokens, model))
+}
+
+/// Parse Grok Build session updates into one UsageRecord per inference stream.
+///
+/// Each `streamStartMs` (agent model call) contributes `max(totalTokens)` for that stream.
+/// Split: input ≈ min, output ≈ max-min (total still equals max).
+fn grok_usage_records_from_jsonl_lines<I>(
+    lines: I,
+    fallback_model: Option<&str>,
+) -> Vec<UsageRecord>
+where
+    I: Iterator<Item = String>,
+{
+    // group_key -> (first_ts, min_tt, max_tt, model)
+    let mut groups: BTreeMap<String, (i64, i64, i64, Option<String>)> = BTreeMap::new();
+
+    for line in lines {
+        if !line.contains("totalTokens") {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some((ts, group_key, total_tokens, model)) = extract_grok_update_meta(&value) else {
+            continue;
+        };
+        let entry = groups
+            .entry(group_key)
+            .or_insert((ts, total_tokens, total_tokens, None));
+        if ts < entry.0 {
+            entry.0 = ts;
+        }
+        if total_tokens < entry.1 {
+            entry.1 = total_tokens;
+        }
+        if total_tokens > entry.2 {
+            entry.2 = total_tokens;
+        }
+        if entry.3.is_none() {
+            if let Some(model) = model {
+                entry.3 = Some(model);
+            }
+        }
+    }
+
+    let default_model = fallback_model.unwrap_or("grok-build");
+    let mut records = Vec::with_capacity(groups.len());
+    for (_key, (first_ts, min_tt, max_tt, model)) in groups {
+        if max_tt <= 0 {
+            continue;
+        }
+        let input_tokens = min_tt.max(0);
+        let output_tokens = (max_tt - min_tt).max(0);
+        records.push(UsageRecord {
+            ts: first_ts,
+            model: Some(model.unwrap_or_else(|| default_model.to_string())),
+            input_tokens,
+            output_tokens,
+            cache_tokens: 0,
+        });
+    }
+    records
+}
+
+fn collect_grok_usage_snapshot() -> Result<LocalUsageSnapshot, String> {
+    let home = grok_home_dir();
+    let sessions = home.join("sessions");
+    let mut files = Vec::new();
+    if sessions.is_dir() {
+        collect_updates_jsonl_files(&sessions, &mut files);
+    }
+
+    let mut records = Vec::new();
+    let mut models = BTreeSet::new();
+
+    for path in &files {
+        let Ok(file) = fs::File::open(path) else {
+            continue;
+        };
+        let session_dir = path.parent().unwrap_or(path);
+        let fallback = read_grok_summary_model(session_dir);
+        let reader = BufReader::new(file);
+        let file_records = grok_usage_records_from_jsonl_lines(
+            reader.lines().flatten(),
+            fallback.as_deref(),
+        );
+        for record in file_records {
+            if let Some(model) = &record.model {
+                models.insert(model.clone());
+            }
+            records.push(record);
+        }
+    }
+
+    Ok(LocalUsageSnapshot {
+        source_path: format!(
+            "grok build: {} session files under {}",
+            files.len(),
+            sessions.display()
+        ),
+        records,
+        models: models.into_iter().collect(),
+    })
+}
+
+fn cached_grok_usage(cache: &GrokUsageCacheState) -> Result<LocalUsageSnapshot, String> {
+    {
+        let cache = cache
+            .0
+            .lock()
+            .map_err(|_| "failed to lock grok usage cache".to_string())?;
+        if let Some(snapshot) = fresh_local_usage_snapshot(&cache, LOCAL_USAGE_CACHE_TTL) {
+            return Ok(snapshot);
+        }
+    }
+
+    let snapshot = collect_grok_usage_snapshot()?;
+    let mut cache = cache
+        .0
+        .lock()
+        .map_err(|_| "failed to lock grok usage cache".to_string())?;
+    cache.loaded_at = Some(Instant::now());
+    cache.snapshot = Some(snapshot.clone());
+    Ok(snapshot)
+}
+
+fn get_grok_stats(
+    period: &str,
+    model: Option<String>,
+    cache: &GrokUsageCacheState,
+) -> Result<UsageStats, String> {
+    let (start_ts, end_ts) = period_bounds(period)?;
+    let snapshot = cached_grok_usage(cache)?;
+    let totals = totals_from_records(&snapshot.records, start_ts, end_ts, model);
+    Ok(stats_from_totals(snapshot.source_path, totals))
+}
+
+fn get_grok_models(period: &str, cache: &GrokUsageCacheState) -> Result<Vec<String>, String> {
+    let (start_ts, end_ts) = period_bounds(period)?;
+    let snapshot = cached_grok_usage(cache)?;
+    let mut models = BTreeSet::new();
+
+    for record in &snapshot.records {
+        if start_ts.is_some_and(|start_ts| record.ts < start_ts) || record.ts > end_ts {
+            continue;
+        }
+        if let Some(model) = &record.model {
+            models.insert(model.clone());
+        }
+    }
+
+    if models.is_empty() {
+        Ok(snapshot.models)
+    } else {
+        Ok(models.into_iter().collect())
+    }
+}
+
 fn window_logical_size(compact: bool) -> LogicalSize<f64> {
     if compact {
         LogicalSize::new(COMPACT_SIZE.0, COMPACT_SIZE.1)
@@ -1153,6 +1418,7 @@ fn get_stats(
     model: Option<String>,
     source: State<'_, DataSourceState>,
     local_cache: State<'_, LocalUsageCacheState>,
+    grok_cache: State<'_, GrokUsageCacheState>,
 ) -> Result<UsageStats, String> {
     let data_source = *source
         .0
@@ -1162,6 +1428,7 @@ fn get_stats(
     match data_source {
         DataSource::LocalLogs => get_local_log_stats(&period, model, &local_cache),
         DataSource::CcSwitch => get_ccswitch_stats(&period, model),
+        DataSource::GrokBuild => get_grok_stats(&period, model, &grok_cache),
     }
 }
 
@@ -1170,6 +1437,7 @@ fn get_models(
     period: String,
     source: State<'_, DataSourceState>,
     local_cache: State<'_, LocalUsageCacheState>,
+    grok_cache: State<'_, GrokUsageCacheState>,
 ) -> Result<Vec<String>, String> {
     let data_source = *source
         .0
@@ -1179,6 +1447,7 @@ fn get_models(
     match data_source {
         DataSource::LocalLogs => get_local_log_models(&period, &local_cache),
         DataSource::CcSwitch => get_ccswitch_models(&period),
+        DataSource::GrokBuild => get_grok_models(&period, &grok_cache),
     }
 }
 
@@ -1196,6 +1465,7 @@ fn set_data_source_from_window(app: AppHandle, source: String) -> Result<String,
     let next = match source.as_str() {
         "local" => DataSource::LocalLogs,
         "ccswitch" => DataSource::CcSwitch,
+        "grok" => DataSource::GrokBuild,
         _ => return Err(format!("unsupported data source: {source}")),
     };
 
@@ -1247,6 +1517,12 @@ fn show_native_context_menu(
             "cc-switch",
             current_source == DataSource::CcSwitch,
         );
+        append_native_menu_item(
+            menu,
+            MENU_SOURCE_GROK,
+            "Grok Build",
+            current_source == DataSource::GrokBuild,
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         append_native_menu_item(menu, MENU_QUIT, "Quit", false);
 
@@ -1269,6 +1545,7 @@ fn show_native_context_menu(
             MENU_REFRESH => refresh_window(&app),
             MENU_SOURCE_LOCAL => set_data_source(&app, DataSource::LocalLogs),
             MENU_SOURCE_CCSWITCH => set_data_source(&app, DataSource::CcSwitch),
+            MENU_SOURCE_GROK => set_data_source(&app, DataSource::GrokBuild),
             MENU_QUIT => app.exit(0),
             _ => {}
         }
@@ -1574,6 +1851,10 @@ fn set_data_source_cmd(app: AppHandle, source: String) -> Result<(), String> {
             set_data_source(&app, DataSource::CcSwitch);
             Ok(())
         }
+        "grok" => {
+            set_data_source(&app, DataSource::GrokBuild);
+            Ok(())
+        }
         _ => Err(format!("unknown source: {source}")),
     }
 }
@@ -1597,6 +1878,7 @@ fn menu_action(app: AppHandle, action: String) {
         "refresh" => refresh_window(&app),
         "source_local" => set_data_source(&app, DataSource::LocalLogs),
         "source_ccswitch" => set_data_source(&app, DataSource::CcSwitch),
+        "source_grok" => set_data_source(&app, DataSource::GrokBuild),
         "quit" => app.exit(0),
         _ => {}
     }
@@ -1615,10 +1897,7 @@ async fn show_context_menu(window: Window, x: f64, y: f64) {
         .lock()
         .map(|s| *s)
         .unwrap_or(DataSource::LocalLogs);
-    let src_str = match source {
-        DataSource::LocalLogs => "local",
-        DataSource::CcSwitch => "ccswitch",
-    };
+    let src_str = source.as_str();
     if let Some(old) = app.get_window("context_menu") {
         let _ = old.eval(&format!("window.showAt({x},{y},\"{src_str}\")"));
         return;
@@ -1630,7 +1909,7 @@ async fn show_context_menu(window: Window, x: f64, y: f64) {
         tauri::WindowUrl::App("menu.html".into()),
     )
     .title("")
-    .inner_size(200.0, 140.0)
+    .inner_size(200.0, 170.0)
     .position(x, y)
     .decorations(false)
     .transparent(true)
@@ -1647,6 +1926,7 @@ fn main() {
     let refresh = CustomMenuItem::new("refresh".to_string(), "Refresh");
     let source_local = CustomMenuItem::new("source_local".to_string(), "[x] Local Codex/Claude");
     let source_ccswitch = CustomMenuItem::new("source_ccswitch".to_string(), "[ ] cc-switch");
+    let source_grok = CustomMenuItem::new("source_grok".to_string(), "[ ] Grok Build");
     let quit = CustomMenuItem::new("quit".to_string(), "Quit");
     let tray = SystemTray::new().with_menu(
         SystemTrayMenu::new()
@@ -1654,6 +1934,7 @@ fn main() {
             .add_item(refresh)
             .add_item(source_local)
             .add_item(source_ccswitch)
+            .add_item(source_grok)
             .add_item(quit),
     );
 
@@ -1661,6 +1942,7 @@ fn main() {
         .manage(PinState(AtomicBool::new(true)))
         .manage(DataSourceState(Mutex::new(DataSource::LocalLogs)))
         .manage(LocalUsageCacheState(Mutex::new(LocalUsageCache::default())))
+        .manage(GrokUsageCacheState(Mutex::new(LocalUsageCache::default())))
         .manage(WindowStateSaveState(Mutex::new(
             WindowStateSaveRuntime::default(),
         )))
@@ -1750,6 +2032,7 @@ fn main() {
                 }
                 "source_local" => set_data_source(app, DataSource::LocalLogs),
                 "source_ccswitch" => set_data_source(app, DataSource::CcSwitch),
+                "source_grok" => set_data_source(app, DataSource::GrokBuild),
                 "quit" => app.exit(0),
                 _ => {}
             },
@@ -1833,5 +2116,66 @@ mod tests {
         let pending = finish_window_state_save_worker(&runtime).unwrap();
         assert_eq!(pending, latest);
         assert!(queue_window_state_save(&runtime, first));
+    }
+
+    #[test]
+    fn grok_usage_records_one_record_per_stream_using_max_total_tokens() {
+        // Same prompt, two inference streams: total should be max(s1)+max(s2) = 2500+800.
+        let lines = [
+            r#"{"timestamp":100,"params":{"_meta":{"totalTokens":1000,"promptId":"p1","streamStartMs":10},"update":{"sessionUpdate":"agent_message_chunk","content":{"_meta":{"modelId":"grok-4.5"}}}}}"#,
+            r#"{"timestamp":101,"params":{"_meta":{"totalTokens":2500,"promptId":"p1","streamStartMs":10},"update":{"sessionUpdate":"tool_call"}}}"#,
+            r#"{"timestamp":200,"params":{"_meta":{"totalTokens":500,"promptId":"p1","streamStartMs":20},"update":{"sessionUpdate":"agent_message_chunk"}}}"#,
+            r#"{"timestamp":201,"params":{"_meta":{"totalTokens":800,"promptId":"p1","streamStartMs":20},"update":{"sessionUpdate":"tool_call"}}}"#,
+        ];
+        let records =
+            grok_usage_records_from_jsonl_lines(lines.into_iter().map(str::to_string), None);
+        assert_eq!(records.len(), 2);
+
+        let s1 = records.iter().find(|r| r.ts == 100).expect("stream 10");
+        // max=2500, min=1000 → input=min, output=max-min
+        assert_eq!(s1.input_tokens, 1000);
+        assert_eq!(s1.output_tokens, 1500);
+        assert_eq!(s1.cache_tokens, 0);
+        assert_eq!(s1.input_tokens + s1.output_tokens, 2500);
+        assert_eq!(s1.model.as_deref(), Some("grok-4.5"));
+
+        let s2 = records.iter().find(|r| r.ts == 200).expect("stream 20");
+        assert_eq!(s2.input_tokens + s2.output_tokens, 800);
+        assert_eq!(s2.model.as_deref(), Some("grok-build"));
+
+        let total: i64 = records
+            .iter()
+            .map(|r| r.input_tokens + r.output_tokens + r.cache_tokens)
+            .sum();
+        assert_eq!(total, 3300);
+    }
+
+    #[test]
+    fn grok_usage_records_fallback_stream_key_without_stream_start() {
+        // Without streamStartMs, each prompt collapses to one stream keyed by prompt.
+        let lines = [
+            r#"{"timestamp":50,"params":{"_meta":{"totalTokens":10,"promptId":"only"},"update":{}}}"#,
+            r#"{"timestamp":51,"params":{"_meta":{"totalTokens":40,"promptId":"only"},"update":{}}}"#,
+        ];
+        let records = grok_usage_records_from_jsonl_lines(
+            lines.into_iter().map(str::to_string),
+            Some("sub2api-grok"),
+        );
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].model.as_deref(), Some("sub2api-grok"));
+        assert_eq!(records[0].input_tokens + records[0].output_tokens, 40);
+        assert_eq!(records[0].ts, 50);
+    }
+
+    #[test]
+    fn grok_usage_records_ignores_lines_without_total_tokens() {
+        let lines = [
+            r#"{"timestamp":1,"params":{"_meta":{"promptId":"p"},"update":{}}}"#,
+            r#"{"timestamp":2,"params":{"_meta":{"totalTokens":100,"promptId":"p","streamStartMs":1},"update":{}}}"#,
+        ];
+        let records =
+            grok_usage_records_from_jsonl_lines(lines.into_iter().map(str::to_string), None);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].input_tokens + records[0].output_tokens, 100);
     }
 }

@@ -42,6 +42,7 @@
     <div class="sep"></div>
     <button class="item" data-action="source_local">[ ] Local Codex/Claude</button>
     <button class="item" data-action="source_ccswitch">[ ] cc-switch</button>
+    <button class="item" data-action="source_grok">[ ] Grok Build</button>
     <div class="sep"></div>
     <button class="item" data-action="quit">Quit</button>
   </div>
@@ -51,8 +52,10 @@
     function updateMarkers(source) {
       var el1 = document.querySelector('[data-action="source_local"]');
       var el2 = document.querySelector('[data-action="source_ccswitch"]');
+      var el3 = document.querySelector('[data-action="source_grok"]');
       if (el1) el1.textContent = (source === "local" ? "[x]" : "[ ]") + " Local Codex/Claude";
       if (el2) el2.textContent = (source === "ccswitch" ? "[x]" : "[ ]") + " cc-switch";
+      if (el3) el3.textContent = (source === "grok" ? "[x]" : "[ ]") + " Grok Build";
     }
 
     window.updateMarkers = updateMarkers;
